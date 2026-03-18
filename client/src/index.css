@@ -319,7 +319,7 @@ a { text-decoration: none; }
 .uz-t { font-size: 13px; font-weight: 700; color: var(--text); margin-bottom: 3px; }
 .uz-d { font-size: 11px; color: var(--t3); }
 .uz-f { font-size: 11px; color: #16a34a; font-weight: 700; margin-top: 5px; }
-.slider { -webkit-appearance: none; width: 100%; height: 5px; background: var(--border); border-radius: 3px; outline: none; }
+.slider { -webkit-appearance: none;appearance:none; width: 100%; height: 5px; background: var(--border); border-radius: 3px; outline: none; }
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none; width: 16px; height: 16px;
   background: var(--blue); border-radius: 50%; cursor: pointer;
