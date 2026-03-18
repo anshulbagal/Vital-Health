@@ -1,0 +1,6 @@
+node_modules/
+.env
+*.h5
+*.keras
+__pycache__/
+flask-api/model/
