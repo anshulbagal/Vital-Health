@@ -7,7 +7,16 @@ const PredictionSchema = new mongoose.Schema({
   // Input method
   method: {
     type: String,
-    enum: ['File Upload', 'Live Capture', 'Manual Entry'],
+    enum: [
+    'File Upload',
+    'Live Capture',
+    'Live Sensors',
+    'Manual Entry',
+    'Manual + Camera',
+    'Manual + Audio',
+    'Manual + Camera + Audio',
+    'combined',
+  ],
     required: true,
   },
 

@@ -1,0 +1,21 @@
+{
+  "version": "3.0",
+  "confidence": 0.95,
+  "input_features": [
+    "sleep_hrs/10",
+    "hydration_L/4",
+    "heart_bpm/130",
+    "stress_0-1",
+    "activity_0-1",
+    "hemoglobin/17",
+    "breathing/30",
+    "pallor_0-1"
+  ],
+  "outputs": [
+    "stress",
+    "fatigue",
+    "dehydration",
+    "anemia"
+  ],
+  "dataset": "SaYoPillow + Anemia Blood Values + Sleep Health"
+}

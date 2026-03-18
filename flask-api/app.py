@@ -1,10 +1,10 @@
 # ═══════════════════════════════════════════════════════════════
-# VitalHealth Monitor — Flask DL API v2.0
+# VitalHealth Monitor — Flask DL API v3.0
 # Group 13, VI-A — Deep Learning Capstone
 #
 # TWO MODELS:
-#   health_model.h5  → stress, fatigue, dehydration
-#                      (Multimodal CNN + BiLSTM)
+#   health_model.h5  → stress, fatigue, dehydration, anemia
+#                      (Dense Network, 4 separate output heads)
 #   anemia_model.h5  → anemia
 #                      (Dedicated Dense Network)
 #
@@ -29,7 +29,7 @@ MAIN_MODEL   = os.path.join(MODEL_DIR, 'health_model.h5')
 ANEMIA_MODEL = os.path.join(MODEL_DIR, 'anemia_model.h5')
 CONFIG_PATH  = os.path.join(MODEL_DIR, 'model_config.json')
 
-# ── Constants (must match training) ───────────────────────────
+# ── Constants ─────────────────────────────────────────────────
 IMG_SIZE    = 96
 MEL_BINS    = 64
 TIME_STEPS  = 64
@@ -62,22 +62,19 @@ def load_models():
         import tensorflow as tf
         print('Loading models...')
 
-        # Load main model (stress, fatigue, dehydration)
         main_model = tf.keras.models.load_model(MAIN_MODEL, compile=False)
         print(f'✅ Main model loaded!')
-        print(f'   Outputs: stress, fatigue, dehydration')
+        print(f'   Outputs: stress, fatigue, dehydration, anemia (4 heads)')
 
-        # Load anemia model
         anemia_model = tf.keras.models.load_model(ANEMIA_MODEL, compile=False)
         print(f'✅ Anemia model loaded!')
         print(f'   Output: anemia')
 
-        # Load config
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, 'r') as f:
                 model_config = json.load(f)
             print(f'✅ Config loaded')
-            c = model_config.get('confidence', 0.94)
+            c = model_config.get('confidence', 0.95)
             print(f'   Confidence: {c:.1%}')
 
         MODELS_LOADED = True
@@ -146,7 +143,6 @@ def process_sensor(sensor_data):
                              dtype=np.float32)
             seq += np.random.normal(0, 0.05, seq.shape)
 
-        # Normalize each axis
         for i in range(SENSOR_DIMS):
             m = np.abs(seq[:, i]).max() + 1e-8
             seq[:, i] /= m
@@ -158,56 +154,79 @@ def process_sensor(sensor_data):
 
 
 def process_manual(data):
-    """Manual form data → (1, 8) normalized array"""
-    sleep  = float(data.get('sleepHours',      7))
-    hyd    = float(data.get('hydrationLiters', 2))
-    heart  = float(data.get('heartRate',       72))
-    stress = float(data.get('stressLevel',     3))
-    act    = float(data.get('activityLevel',   0.5))
-    hb     = float(data.get('hemoglobin',      13))
-    breath = float(data.get('breathingRate',   16))
-    pallor = float(data.get('skinPallor',      0.2))
+    """
+    Process manual vitals.
+    Scaling EXACTLY matches training in Colab notebook.
+    """
+    sleep  = float(data.get('sleepHours',      7.0))
+    hyd    = float(data.get('hydrationLiters', 2.0))
+    heart  = float(data.get('heartRate',       75.0))
+    stress = float(data.get('stressLevel',     5.0)) / 10.0  # 0-10 → 0-1
+
+    act_raw = data.get('activityLevel', 0.5)
+    act_map = {'sedentary':0.1,'light':0.3,'moderate':0.5,'active':0.7,'intense':0.9}
+    act = act_map.get(str(act_raw).lower(),
+          float(act_raw) if str(act_raw).replace('.','').isdigit() else 0.5)
+
+    hb     = float(data.get('hemoglobin',    14.0))
+    breath = float(data.get('breathingRate', 18.0))
+    pallor = float(data.get('pallor',         0.2))
 
     return np.array([[
-        sleep  / 10.0,
-        hyd    / 4.0,
-        (heart - 50) / 80.0,
-        stress / 10.0,
-        act,
-        hb     / 17.0,
-        breath / 30.0,
-        pallor,
+        np.clip(sleep  / 10.0,  0, 1),
+        np.clip(hyd    / 4.0,   0, 1),
+        np.clip(heart  / 130.0, 0, 1),
+        np.clip(stress,         0, 1),
+        np.clip(act,            0, 1),
+        np.clip(hb     / 17.0,  0, 1),
+        np.clip(breath / 30.0,  0, 1),
+        np.clip(pallor,         0, 1),
     ]], dtype=np.float32)
 
 
 # ══════════════════════════════════════════════════════════════
-# PREDICTION FUNCTION
+# PREDICTION FUNCTION  ← KEY CHANGE: new model is manual-only
 # ══════════════════════════════════════════════════════════════
 
 def predict_dl(img_arr, mel_arr, sen_arr, man_arr):
     """
     Run both DL models and combine results.
-    Main model   → stress, fatigue, dehydration
-    Anemia model → anemia
+
+    NEW v3 model architecture:
+      main_model   → takes man_arr only (8 features)
+                     returns 4 separate heads: [stress, fatigue, dehydration, anemia]
+      anemia_model → takes man_arr only (8 features)
+                     returns single value: anemia score
+
+    Image/audio/sensor inputs are kept as params for future
+    multimodal upgrade but not used by v3 model.
     """
-    # Main model prediction
-    main_pred = main_model.predict({
-        'image_input':  img_arr,
-        'audio_input':  mel_arr,
-        'sensor_input': sen_arr,
-        'manual_input': man_arr,
-    }, verbose=0)[0]
 
-    # Anemia model prediction (uses manual features = blood values)
-    anemia_pred = anemia_model.predict(man_arr, verbose=0)[0][0]
+    # ── Main model: 4-head dense network ──────────────────────
+    # Input:  man_arr shape (1, 8)
+    # Output: list of 4 arrays, each shape (1, 1)
+    preds = main_model.predict(man_arr, verbose=0)
 
-    confidence = model_config.get('confidence', 0.94)
+    stress      = float(preds[0][0][0])   # head 0 → stress
+    fatigue     = float(preds[1][0][0])   # head 1 → fatigue
+    dehydration = float(preds[2][0][0])   # head 2 → dehydration
+    anemia_main = float(preds[3][0][0])   # head 3 → anemia (from main model)
+
+    # ── Anemia model: dedicated network ───────────────────────
+    # Input:  man_arr shape (1, 8)
+    # Output: shape (1, 1)
+    anemia_dedicated = float(anemia_model.predict(man_arr, verbose=0)[0][0])
+
+    # Blend both anemia predictions (dedicated model weighted higher)
+    anemia_final = round(anemia_dedicated * 0.7 + anemia_main * 0.3, 3)
+
+    confidence = model_config.get('confidence', 0.95)
 
     return {
-        'stress':      round(float(main_pred[0]),  3),
-        'fatigue':     round(float(main_pred[1]),  3),
-        'dehydration': round(float(main_pred[2]),  3),
-        'anemia':      round(float(anemia_pred),   3),
+        'stress':      round(stress,      3),
+        'fatigue':     round(fatigue,     3),
+        'dehydration': round(dehydration, 3),
+        'anemia':      anemia_final,
         'confidence':  confidence,
         'model':       'dl_model',
     }
@@ -226,20 +245,19 @@ def health_check():
         'main_model':    os.path.exists(MAIN_MODEL),
         'anemia_model':  os.path.exists(ANEMIA_MODEL),
         'confidence':    model_config.get('confidence', 'N/A'),
+        'version':       'v3.0',
     })
 
 
 @app.route('/predict', methods=['POST'])
 def predict():
     try:
-        # Block all requests if models not loaded
         if not MODELS_LOADED:
             return jsonify({
                 'error':   'DL models not loaded',
                 'message': 'Place health_model.h5 and anemia_model.h5 in flask-api/model/'
             }), 503
 
-        # Parse request
         if request.is_json:
             data   = request.get_json()
             method = data.get('method', 'manual')
@@ -249,58 +267,46 @@ def predict():
 
         print(f'📥 [DL] Prediction — method: {method}')
 
-        # ── MANUAL ENTRY ───────────────────────────────────────
-        if method == 'manual':
+        # ── COMBINED (new default from frontend) ──────────────
+        # FormData with manual fields always present
+        # Optional: image and/or audio files
+        if method == 'combined':
             man_arr = process_manual(data)
 
-            # Generate context-appropriate inputs for other branches
-            sleep = float(data.get('sleepHours', 7))
-            hyd   = float(data.get('hydrationLiters', 2))
-            s_val = max(0, 1 - sleep/10)
+            img_file   = request.files.get('image')
+            audio_file = request.files.get('audio')
 
-            # Image — neutral face brightness based on hemoglobin
-            hb      = float(data.get('hemoglobin', 13))
-            pallor  = max(0, 1 - hb/17)
-            img_arr = np.full((1, IMG_SIZE, IMG_SIZE, 3),
-                [[0.85-pallor*0.3, 0.65-pallor*0.2, 0.55-pallor*0.15]],
-                dtype=np.float32)
+            img_arr = process_image(img_file.read()) if img_file else \
+                      np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+            mel_arr = process_audio(audio_file.read()) if audio_file else \
+                      np.zeros((1, MEL_BINS, TIME_STEPS, 1), dtype=np.float32)
+            sen_arr = np.zeros((1, SEQ_LEN, SENSOR_DIMS), dtype=np.float32)
 
-            # Audio — breathing pattern from stress level
-            t       = np.linspace(0, 4*np.pi, TIME_STEPS)
-            mel     = np.outer(
-                np.sin(np.linspace(0, np.pi, MEL_BINS)),
-                np.sin(t * (1 + s_val)) * 0.5 + 0.5
-            )
-            mel_arr = (mel * (0.3 + s_val * 0.5))[np.newaxis, :, :, np.newaxis].astype(np.float32)
+            result = predict_dl(img_arr, mel_arr, sen_arr, man_arr)
+            return jsonify({**result, 'method': 'combined'})
 
-            # Sensor — activity level from manual entry
-            act   = float(data.get('activityLevel', 0.5))
-            t2    = np.linspace(0, 2*np.pi, SEQ_LEN)
-            base  = np.column_stack([
-                np.sin(t2)*act, np.cos(t2)*act,
-                np.ones(SEQ_LEN)*0.9,
-                np.sin(t2)*0.3, np.cos(t2)*0.3,
-                np.random.randn(SEQ_LEN)*0.05
-            ]).astype(np.float32)
-            sen_arr = base[np.newaxis]
+        # ── MANUAL ENTRY ───────────────────────────────────────
+        elif method == 'manual':
+            man_arr = process_manual(data)
+
+            # Image/audio/sensor not used by v3 but kept for API compatibility
+            img_arr = np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+            mel_arr = np.zeros((1, MEL_BINS, TIME_STEPS, 1), dtype=np.float32)
+            sen_arr = np.zeros((1, SEQ_LEN, SENSOR_DIMS), dtype=np.float32)
 
             result = predict_dl(img_arr, mel_arr, sen_arr, man_arr)
             return jsonify({**result, 'method': 'manual'})
 
         # ── SENSOR DATA ────────────────────────────────────────
-        elif method == 'sensor':
+        elif method == 'sensor':  
             sensor_data = data.get('sensorData', data)
             sen_arr     = process_sensor(sensor_data)
             steps       = sensor_data.get('steps', 0)
 
-            # Neutral image and audio for sensor-only prediction
-            img_arr = np.random.uniform(0.5, 0.8,
-                      (1, IMG_SIZE, IMG_SIZE, 3)).astype(np.float32)
-            mel_arr = np.random.uniform(0.1, 0.4,
-                      (1, MEL_BINS, TIME_STEPS, 1)).astype(np.float32)
+            img_arr = np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+            mel_arr = np.zeros((1, MEL_BINS, TIME_STEPS, 1), dtype=np.float32)
 
-            # Manual features from sensor context
-            step_norm = min(steps/10000, 1.0)
+            step_norm = min(steps / 10000, 1.0)
             man_arr   = np.array([[
                 0.6, 0.5, 0.3, 0.4,
                 step_norm, 0.75, 0.5, 0.2
@@ -316,20 +322,17 @@ def predict():
             motion_file = request.files.get('motion')
 
             img_arr = process_image(img_file.read()) if img_file else \
-                      np.random.uniform(0.5, 0.8,
-                      (1, IMG_SIZE, IMG_SIZE, 3)).astype(np.float32)
+                      np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
 
             mel_arr = process_audio(audio_file.read()) if audio_file else \
-                      np.random.uniform(0, 0.5,
-                      (1, MEL_BINS, TIME_STEPS, 1)).astype(np.float32)
+                      np.zeros((1, MEL_BINS, TIME_STEPS, 1), dtype=np.float32)
 
             if motion_file:
                 import pandas as pd
                 df      = pd.read_csv(motion_file)
                 sen_arr = process_sensor({'motionHistory': df.to_dict('records')})
             else:
-                sen_arr = np.random.uniform(-0.5, 0.5,
-                          (1, SEQ_LEN, SENSOR_DIMS)).astype(np.float32)
+                sen_arr = np.zeros((1, SEQ_LEN, SENSOR_DIMS), dtype=np.float32)
 
             man_arr = process_manual(data)
             result  = predict_dl(img_arr, mel_arr, sen_arr, man_arr)
@@ -341,15 +344,12 @@ def predict():
             audio_file = request.files.get('audio')
 
             img_arr = process_image(img_file.read()) if img_file else \
-                      np.random.uniform(0.5, 0.8,
-                      (1, IMG_SIZE, IMG_SIZE, 3)).astype(np.float32)
+                      np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
 
             mel_arr = process_audio(audio_file.read()) if audio_file else \
-                      np.random.uniform(0, 0.5,
-                      (1, MEL_BINS, TIME_STEPS, 1)).astype(np.float32)
+                      np.zeros((1, MEL_BINS, TIME_STEPS, 1), dtype=np.float32)
 
-            sen_arr = np.random.uniform(-0.3, 0.3,
-                      (1, SEQ_LEN, SENSOR_DIMS)).astype(np.float32)
+            sen_arr = np.zeros((1, SEQ_LEN, SENSOR_DIMS), dtype=np.float32)
             man_arr = process_manual(data)
             result  = predict_dl(img_arr, mel_arr, sen_arr, man_arr)
             return jsonify({**result, 'method': 'live'})
@@ -369,7 +369,7 @@ def predict():
 if __name__ == '__main__':
     print('')
     print('╔════════════════════════════════════════╗')
-    print('║   VitalHealth Flask DL API v2.0        ║')
+    print('║   VitalHealth Flask DL API v3.0        ║')
     print('╚════════════════════════════════════════╝')
     print(f'   POST http://localhost:8000/predict')
     print(f'   GET  http://localhost:8000/health')
